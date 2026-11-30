@@ -66,6 +66,13 @@ class State(TypedDict, total=False):
 
 
 def claim(worker_id: str) -> dict | None:
+    """Reserve one eligible ingestion or agent job for this worker.
+
+    Lock an available queued/retrying job or an expired leased job, skipping rows
+    locked by other workers. Record the lease owner and expiry, increment the
+    attempt count and fence token, and return the IDs needed for processing.
+    Return None when no eligible job is available.
+    """
     with transaction() as session:
         job = session.scalar(
             select(Job)
@@ -97,6 +104,12 @@ def claim(worker_id: str) -> dict | None:
 
 class Ingestion:
     def __init__(self, job: dict):
+        """Load the claimed job's document references and saved processing settings.
+
+        Read its version, run, and job rows to capture the original file reference,
+        document ID, file extension, checkpoint thread ID, and configuration. These
+        values let later stages process the revision using its recorded settings.
+        """
         self.job = job
         with transaction() as session:
             version = session.get(Version, job["version_id"])
@@ -108,6 +121,13 @@ class Ingestion:
             self.extension = session.get(Job, job["job_id"]).payload["extension"]
 
     def guard(self, session):
+        """Check that this worker may still modify the ingestion's database rows.
+
+        Lock the job in the caller's transaction and raise LostLease if its leased
+        status or fence token no longer matches this claim. Raise Cancelled if a
+        stop was requested, the document is inactive, or the run owner lost read
+        access. Return the job, run, and version for guarded reads and writes.
+        """
         job = session.scalar(select(Job).where(Job.job_id == self.job["job_id"]).with_for_update())
         if job.status != "leased" or job.fence_token != self.job["fence"]:
             raise LostLease()
@@ -122,12 +142,27 @@ class Ingestion:
         return job, run, session.get(Version, self.job["version_id"])
 
     def progress(self, stage: str, status: str, **counts):
+        """Persist the current ingestion stage and optional progress counts.
+
+        After checking ownership and access, mark the run as running, replace its
+        progress details with the supplied stage/counts, and set the version's
+        processing status in the same transaction.
+        """
         with transaction() as session:
             _, run, version = self.guard(session)
             run.status, run.progress = "running", {"stage": stage, **counts}
             version.status = status
 
     def extract(self, state: State):
+        """Convert the original file into retained, source-aware extraction artifacts.
+
+        Verify the saved Docling version, download the original, and convert file
+        batches while reusing previously recorded canonical batches when present.
+        Store canonical JSON, previews, tables, pictures, and a section map in
+        object storage; update the version's artifact manifest and quality report.
+        Return the manifest for chunking, or raise ReviewRequired when extraction
+        is incomplete or has warnings so the artifacts can be inspected.
+        """
         self.progress("Extracting source structure", "extracting")
         if package_version("docling") != self.config["docling_version"]:
             raise ValueError("Docling version changed; create a new processing revision")
@@ -218,6 +253,14 @@ class Ingestion:
         return {"manifest": manifest}
 
     def chunk(self, state: State):
+        """Create searchable chunks and citation mappings from extracted batches.
+
+        Reuse existing chunks when their count matches the readiness manifest.
+        Otherwise create source-aware text chunks, resolve section references,
+        and insert Chunk and SourceSpan rows with full-text search vectors in one
+        transaction. Save token-quality statistics and chunk readiness, then return
+        the chunk count. Convert chunk-validation errors into ReviewRequired.
+        """
         self.progress("Creating source-aware chunks", "chunking")
         with transaction() as session:
             _, _, version = self.guard(session)
@@ -288,6 +331,14 @@ class Ingestion:
         return {"chunk_count": len(chunks)}
 
     def embed(self, state: State):
+        """Generate and persist missing semantic-search vectors for this revision.
+
+        Select chunks without an embedding for the saved configuration signature,
+        embed their contextualized text in groups of up to 32, validate response
+        counts and vector values/dimensions, and insert each group in a guarded
+        transaction. Return indexed=True when done, or indexed=False immediately
+        when embeddings are not configured.
+        """
         if not embedding_enabled(self.config):
             return {"indexed": False}
         self.progress("Embedding validated chunks", "indexing", chunks=state["chunk_count"])
@@ -336,6 +387,14 @@ class Ingestion:
         return {"indexed": True}
 
     def publish(self, state: State):
+        """Finalize revision readiness and record its publication or extraction outcome.
+
+        Lock the document and, for indexed content, verify the embedding count,
+        mark the version ready, set its publication time, and queue saved-result
+        invalidation. Without embeddings, mark the version chunked. Save final
+        readiness flags, run progress, and an audit event in the same transaction.
+        Return the ready/chunked outcome; an already finalized version is reused.
+        """
         with transaction() as session:
             _, run, version = self.guard(session)
             if version.readiness_manifest.get("finalized"):
@@ -389,6 +448,12 @@ class Ingestion:
         return {"outcome": "ready" if state["indexed"] else "chunked"}
 
     def graph(self, saver):
+        """Build the ordered extract -> chunk -> embed -> publish workflow.
+
+        Compile the graph with the supplied checkpoint saver so stage outputs and
+        execution progress can be persisted and resumed using the run's thread ID.
+        Return the compiled graph without executing it.
+        """
         builder = StateGraph(State)
         nodes = [
             ("extract", self.extract),
@@ -406,6 +471,14 @@ class Ingestion:
 
 
 def process(job: dict, saver):
+    """Execute a claimed job and persist its terminal processing state.
+
+    Delegate agent jobs to the agent worker. For ingestion, maintain a heartbeat,
+    start or resume the checkpointed graph, and translate completion, cancellation,
+    review needs, or errors into job/run/version updates. Stop the heartbeat after
+    execution and finalize only if this claim still owns the job. Preserve a
+    committed publication outcome if a later checkpoint/framework error occurs.
+    """
     if job.get("job_type") == "agent":
         from backend.agent import process as process_agent
 
@@ -414,6 +487,12 @@ def process(job: dict, saver):
     stop = threading.Event()
 
     def heartbeat():
+        """Renew this ingestion job's lease every 15 seconds until processing stops.
+
+        Extend the expiry only while the job is leased with this claim's fence
+        token, allowing another worker to recover it after heartbeat loss. Log
+        renewal errors and keep trying until the stop event is set.
+        """
         while not stop.wait(15):
             try:
                 with transaction() as session:
@@ -477,6 +556,12 @@ def process(job: dict, saver):
 
 
 def invalidate():
+    """Handle one queued saved-result invalidation job, if available.
+
+    Lock an invalidation job while skipping rows held by other workers. Mark all
+    saved results stale and complete the job in one transaction. This prototype
+    deliberately invalidates every result rather than filtering by document.
+    """
     with transaction() as session:
         job = session.scalar(
             select(Job)
@@ -491,6 +576,13 @@ def invalidate():
 
 
 def main():
+    """Run the worker dispatcher with a shared PostgreSQL checkpoint connection pool.
+
+    Configure logging and checkpoint serialization, assign a worker identity, and
+    repeatedly handle result invalidation before claiming and processing work.
+    Pause briefly when idle or after dispatch errors, and exit on KeyboardInterrupt
+    while closing the checkpoint pool through its context manager.
+    """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     os.environ.setdefault("LANGGRAPH_STRICT_MSGPACK", "true")
     worker_id = f"{socket.gethostname()}:{new_id()}"

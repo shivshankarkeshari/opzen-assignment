@@ -16,6 +16,88 @@ def test_iteration_configuration_has_hard_five_ceiling():
             Settings(_env_file=None, agent_max_iterations=count)
 
 
+def test_answer_context_preserves_policy_date_and_follow_up_amount():
+    from backend.agent import Agent
+
+    agent = Agent.__new__(Agent)
+    agent.versions = []
+    agent.input = {
+        "question": "What changes if that amount becomes INR 2,500,000?",
+        "intent": "answer",
+        "search_scope": {"scope": "effective_on", "effective_on": "2025-06-30"},
+        "prior_context": [{"question": "Approve INR 1,500,000?", "claims": []}],
+    }
+    context = agent.answer_context()
+    assert context["question"] == agent.input["question"]
+    assert context["resolved_effective_on"] == "2025-06-30"
+    assert context["prior_context"] == agent.input["prior_context"]
+    agent.input["search_scope"] = {"scope": "selected_versions", "version_ids": ["revision"]}
+    assert agent.answer_context()["resolved_effective_on"] is None
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_finish_supplies_question_to_verifier_and_preserves_rejection(monkeypatch, supported):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from backend.agent import Agent, Answer, Citation, Claim, Verdict
+    from backend.db import Result, new_id
+
+    agent = Agent.__new__(Agent)
+    agent.versions = []
+    agent.max_iterations = 5
+    agent.actor = "demo:analyst"
+    agent.job = {"run_id": new_id()}
+    agent.input = {
+        "question": "What retention rule applied on 2025-06-30?",
+        "intent": "answer",
+        "search_scope": {
+            "query": "retention",
+            "scope": "effective_on",
+            "effective_on": "2025-06-30",
+        },
+    }
+    evidence = {
+        "text": "Keep records for five years.",
+        "document_id": new_id(),
+        "version_id": new_id(),
+    }
+    agent.ledger = lambda state: {"evidence": {"e1": evidence}, "warnings": []}
+    agent.check = lambda state: True
+    run = SimpleNamespace(run_id=agent.job["run_id"], progress={})
+    agent.guard = lambda session: run
+    session = MagicMock()
+    session.scalar.return_value = None
+    monkeypatch.setattr("backend.agent.transaction", lambda: nullcontext(session))
+    monkeypatch.setattr("backend.agent.eligible", lambda *args: [])
+    calls = []
+
+    def model(system, payload, schema, state):
+        calls.append((schema, payload))
+        if schema is Answer:
+            return Answer(
+                claims=[
+                    Claim(
+                        text="The policy requires five years.",
+                        kind="answer",
+                        citations=[Citation(evidence_id="e1", quote=evidence["text"])],
+                    )
+                ],
+                gaps=[],
+            )
+        return Verdict(supported_claims=[0] if supported else [], gaps=[])
+
+    agent.model = model
+    agent.finish({"stop_reason": "sufficient", "iteration": 2})
+    assert calls[1][0] is Verdict
+    assert calls[1][1]["question"] == agent.input["question"]
+    assert calls[1][1]["resolved_effective_on"] == "2025-06-30"
+    result = next(c.args[0] for c in session.add.call_args_list if isinstance(c.args[0], Result))
+    assert bool(result.body["claims"]) is supported
+    assert result.body["answer_status"] == ("supported" if supported else "insufficient_evidence")
+
+
 def test_section_expansion_retains_missing_rule_and_duplicate_heading_identity(monkeypatch):
     from docling_core.types.doc import DoclingDocument
 
