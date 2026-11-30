@@ -163,12 +163,14 @@ def fuse(dense: list, lexical: list, limit=60) -> list[dict]:
 
 
 def search(actor: str, request: SearchRequest, versions: list[dict] | None = None) -> dict:
+    # Resolve the requested scope, or reuse the agent's pinned revisions, then recheck access.
     with transaction() as session:
         versions = eligible(session, actor, request) if versions is None else versions
         authorize_snapshot(session, actor, versions)
     profile = embeddings.profile()
     if profile["embedding_backend"] != "huggingface":
         raise HTTPException(503, "Search requires the configured local Hugging Face profile")
+    # Compare only vectors produced by the active embedding profile; others need reprocessing.
     compatible = [
         v
         for v in versions
@@ -181,6 +183,7 @@ def search(actor: str, request: SearchRequest, versions: list[dict] | None = Non
     )
     if not compatible:
         return {"items": [], "warnings": warnings, "retrieval_mode": "hybrid"}
+    # Bound concurrent query encoding and release the encoder even when inference fails.
     if not inference_lock.acquire(timeout=5):
         raise HTTPException(503, "Query encoder busy; try again shortly")
     try:
@@ -190,6 +193,7 @@ def search(actor: str, request: SearchRequest, versions: list[dict] | None = Non
             raise HTTPException(422, str(exc)) from None
     finally:
         inference_lock.release()
+    # Reject malformed or zero vectors before passing them to the database distance function.
     if (
         len(vector) != profile["embedding_dimensions"]
         or not all(math.isfinite(x) for x in vector)
@@ -202,6 +206,7 @@ def search(actor: str, request: SearchRequest, versions: list[dict] | None = Non
         session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
         authorize_snapshot(session, actor, versions)
         session.execute(text("SET LOCAL statement_timeout = '10s'"))
+        # Materialize verified, compatible chunks so ranking only sees the allowed revision set.
         corpus = (
             select(Embedding.chunk_id, Embedding.vector, Chunk.search_vector)
             .join(Chunk)
@@ -215,10 +220,12 @@ def search(actor: str, request: SearchRequest, versions: list[dict] | None = Non
             .cte("eligible_chunks")
             .prefix_with("MATERIALIZED")
         )
+        # Semantic retrieval: select up to 40 nearest chunks; lower cosine distance is better.
         distance = corpus.c.vector.cosine_distance(vector)
         dense = session.execute(
             select(corpus.c.chunk_id, distance).order_by(distance, corpus.c.chunk_id).limit(40)
         ).all()
+        # Keyword retrieval: match indexed English terms and rank the best 40 textual matches.
         query = func.websearch_to_tsquery("english", request.query)
         rank = func.ts_rank_cd(corpus.c.search_vector, query)
         lexical = session.execute(
@@ -227,10 +234,12 @@ def search(actor: str, request: SearchRequest, versions: list[dict] | None = Non
             .order_by(rank.desc(), corpus.c.chunk_id)
             .limit(40)
         ).all()
+        # Reciprocal rank fusion combines both orderings without treating scores as confidence.
         fused = fuse(dense, lexical)[: request.limit]
         items = []
         version_map = {v["version_id"]: v for v in compatible}
         for hit in fused:
+            # Attach original-source locators and revision metadata so each hit can be cited.
             chunk = session.get(Chunk, hit["chunk_id"])
             sources = [
                 row_dict(s)
@@ -240,6 +249,7 @@ def search(actor: str, request: SearchRequest, versions: list[dict] | None = Non
                     .order_by(SourceSpan.span_order)
                 )
             ]
+            # Withhold chunks whose source mappings are missing or have not been verified.
             if not sources or any(s["mapping_status"] != "verified" for s in sources):
                 continue
             items.append(
@@ -251,10 +261,13 @@ def search(actor: str, request: SearchRequest, versions: list[dict] | None = Non
                 }
             )
         for item in items:
+            # PostgreSQL's internal full-text index representation is not part of the response.
             item.pop("search_vector", None)
+    # Access or applicable revisions may have changed during encoding/ranking; verify again.
     with transaction() as session:
         authorize_snapshot(session, actor, versions)
         if request.scope != "selected_versions":
+            # Explicit revision selections stay pinned; current/date scopes must still resolve equally.
             fresh = eligible(session, actor, request)
             if {v["version_id"] for v in fresh} != {v["version_id"] for v in versions}:
                 raise HTTPException(409, "Applicable revisions changed; search again")

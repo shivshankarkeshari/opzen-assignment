@@ -846,6 +846,19 @@ ORDER BY created_at;
 
 When Langfuse is configured, observations include `agent.run`, `agent.plan`, `agent.act`, `agent.clarify`, `agent.finish`, and `llm.structured`. Content capture is controlled by the telemetry configuration; default payload handling exports field names and serialized size rather than full question/document content.
 
+Each executed collection action also emits a child observation of type `tool`:
+`tool.search`, `tool.outline`, `tool.section` or `tool.compare`. Canonical section
+expansion emits nested `section.expand` observations of type `retriever`, with
+the number of new evidence items and coverage status. Expired/repeated actions
+that stop before dispatch do not emit tool executions. Tool errors are observed
+before the existing scope/error handling catches or propagates them.
+
+Tool arguments and newly collected evidence, outlines or comparison results use
+the same opt-in content capture, credential redaction and 24,000-character bound
+as model payloads. Counts and warnings remain available with content capture off.
+`clarify` and `finish` retain their graph-stage spans. Existing observations do
+not change type retroactively after deploying this instrumentation.
+
 ## 28. Existing tests related to this workflow
 
 [`tests/test_retrieval_agent.py`](../tests/test_retrieval_agent.py) includes checks for the hard five-iteration ceiling, original-question context passed to verification, section expansion, authorized hybrid retrieval, repeated-action stopping, clarification and access rechecks, cross-document hops, checkpoint recovery, safe model-failure results, and paired-source comparison behavior.

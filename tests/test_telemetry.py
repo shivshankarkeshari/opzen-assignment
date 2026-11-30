@@ -55,6 +55,39 @@ def test_observation_populates_input_and_default_output(monkeypatch):
     assert values["output"] == {"returned": 4}
 
 
+@pytest.mark.parametrize(
+    "model,observation_type,expected",
+    [
+        (None, None, "span"),
+        ("test-model", None, "generation"),
+        (None, "tool", "tool"),
+        (None, "retriever", "retriever"),
+    ],
+)
+def test_observation_type_and_model_are_forwarded(monkeypatch, model, observation_type, expected):
+    from contextlib import nullcontext
+
+    from backend import telemetry
+
+    arguments = {}
+
+    class Client:
+        def start_as_current_observation(self, **kwargs):
+            arguments.update(kwargs)
+            return nullcontext(SimpleNamespace(update=lambda **kwargs: None))
+
+    monkeypatch.setattr(
+        telemetry,
+        "settings",
+        lambda: SimpleNamespace(langfuse_public_key="public", langfuse_secret_key="secret"),
+    )
+    monkeypatch.setattr(telemetry, "client", lambda: Client())
+    with telemetry.observe("test", "test-run", model=model, observation_type=observation_type):
+        pass
+    assert arguments["as_type"] == expected
+    assert arguments.get("model") == model
+
+
 def test_http_failure_records_status_without_response_body_or_headers(monkeypatch):
     from backend import telemetry
 

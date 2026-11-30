@@ -3,6 +3,7 @@ import logging
 import re
 from contextlib import ExitStack, contextmanager
 from functools import lru_cache
+from typing import Literal
 
 import httpx
 
@@ -66,8 +67,15 @@ def client():
 
 
 @contextmanager
-def observe(name: str, run_id: str, model: str | None = None, input: dict | None = None):
-    # Deliberately export only stage names and opaque correlation IDs, never document bodies.
+def observe(
+    name: str,
+    run_id: str,
+    model: str | None = None,
+    input: dict | None = None,
+    *,
+    observation_type: Literal["span", "tool", "retriever"] | None = None,
+):
+    """Record a typed stage; callers route protected content through ``payload``."""
     stack = ExitStack()
     observation = None
     if settings().langfuse_public_key and settings().langfuse_secret_key:
@@ -77,7 +85,8 @@ def observe(name: str, run_id: str, model: str | None = None, input: dict | None
                     name=name,
                     metadata={"run_id": run_id},
                     input=input if input is not None else {"stage": name, "run_id": run_id},
-                    **({"as_type": "generation", "model": model} if model else {}),
+                    as_type=observation_type or ("generation" if model else "span"),
+                    **({"model": model} if model else {}),
                 )
             )
             observation = Observation(span)

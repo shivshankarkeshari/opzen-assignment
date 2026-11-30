@@ -67,10 +67,13 @@ def test_local_provider_sends_actual_model_schema_and_no_groq_parameters(
     assert result.status == "OK" and len(requests) == 1
 
 
-def test_provider_model_override_and_legacy_default():
+def test_provider_model_override_and_legacy_default(monkeypatch):
     from backend.config import Settings
     from backend.llm import model_name
 
+    # Evaluation imports can load the local .env into os.environ during collection.
+    for name in ("LLM_PROVIDER", "LLM_MODEL", "GROQ_MODEL"):
+        monkeypatch.delenv(name, raising=False)
     assert model_name(Settings(_env_file=None)) == "openai/gpt-oss-120b"
     assert model_name(Settings(_env_file=None, llm_provider="openai_compatible")) == "lfm3-omni-2b"
     assert model_name(Settings(_env_file=None, llm_model="custom-model")) == "custom-model"

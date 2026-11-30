@@ -19,6 +19,7 @@ from backend.config import settings
 from backend.db import Dependency, Job, Result, Run, new_id, now, transaction
 from backend.retrieval import SearchRequest, authorize_snapshot, eligible, metadata, search, today
 from backend.telemetry import observe
+from backend.telemetry import payload as trace_payload
 
 
 class StrictModel(BaseModel):
@@ -256,52 +257,80 @@ the same tool arguments. You have a maximum of five total exploration iterations
         return version, self.maps[version_id]
 
     def add_section(self, ledger, version_id, section_id, include_parent=True):
-        version, section_map = self.section_map(version_id)
-        total = sum(len(e["text"]) for e in ledger["evidence"].values())
-        remaining = self.config["context_chars"] - total
-        if remaining <= 0:
-            ledger["warnings"].append("context_budget_limited")
-            return
-        fetched = sections.fetch(section_map, section_id, self.config["context_chars"])
-        if fetched["coverage"] != "complete":
-            ledger["warnings"].append(fetched["coverage"])
-        rows = list(fetched["items"])
-        if include_parent and fetched["parent_id"]:
-            parent = sections.fetch(section_map, fetched["parent_id"], self.config["context_chars"])
-            rows += [i for i in parent["items"] if i["section_id"] == fetched["parent_id"]]
-        ordered_ids = []
-        for item in rows:
-            eid = "e" + hashlib.sha256((version_id + item["item_id"]).encode()).hexdigest()[:20]
-            ordered_ids.append(eid)
-            if eid in ledger["evidence"]:
-                continue
-            if len(item["text"]) > remaining:
+        with observe(
+            "section.expand",
+            self.job["run_id"],
+            observation_type="retriever",
+            input={
+                "arguments": trace_payload(
+                    {
+                        "version_id": version_id,
+                        "section_id": section_id,
+                        "include_parent": include_parent,
+                    }
+                )
+            },
+        ) as observation:
+            before = len(ledger["evidence"])
+            version, section_map = self.section_map(version_id)
+            total = sum(len(e["text"]) for e in ledger["evidence"].values())
+            remaining = self.config["context_chars"] - total
+            if remaining <= 0:
                 ledger["warnings"].append("context_budget_limited")
-                continue
-            ledger["evidence"][eid] = {
-                "text": item["text"],
-                "sources": item["sources"],
+                if observation:
+                    observation.update(output={"new_items": 0, "coverage": "budget_limited"})
+                return
+            fetched = sections.fetch(section_map, section_id, self.config["context_chars"])
+            if fetched["coverage"] != "complete":
+                ledger["warnings"].append(fetched["coverage"])
+            rows = list(fetched["items"])
+            if include_parent and fetched["parent_id"]:
+                parent = sections.fetch(
+                    section_map, fetched["parent_id"], self.config["context_chars"]
+                )
+                rows += [i for i in parent["items"] if i["section_id"] == fetched["parent_id"]]
+            ordered_ids = []
+            for item in rows:
+                eid = "e" + hashlib.sha256((version_id + item["item_id"]).encode()).hexdigest()[:20]
+                ordered_ids.append(eid)
+                if eid in ledger["evidence"]:
+                    continue
+                if len(item["text"]) > remaining:
+                    ledger["warnings"].append("context_budget_limited")
+                    continue
+                ledger["evidence"][eid] = {
+                    "text": item["text"],
+                    "sources": item["sources"],
+                    "version_id": version_id,
+                    "document_id": version["document_id"],
+                    "document": metadata([version])[0],
+                    "title": version["title"],
+                    "section_id": item["section_id"],
+                    "section_title": next(
+                        s["title"]
+                        for s in section_map["sections"]
+                        if s["section_id"] == item["section_id"]
+                    ),
+                    "coverage": fetched["coverage"],
+                }
+                remaining -= len(item["text"])
+            ledger.setdefault("section_context", {})[version_id + "|" + section_id] = {
+                "title": fetched["title"],
                 "version_id": version_id,
-                "document_id": version["document_id"],
-                "document": metadata([version])[0],
-                "title": version["title"],
-                "section_id": item["section_id"],
-                "section_title": next(
-                    s["title"]
-                    for s in section_map["sections"]
-                    if s["section_id"] == item["section_id"]
-                ),
-                "coverage": fetched["coverage"],
+                "ordered_evidence_ids": [eid for eid in ordered_ids if eid in ledger["evidence"]],
+                "coverage": fetched["coverage"]
+                if all(eid in ledger["evidence"] for eid in ordered_ids)
+                else "budget_limited",
             }
-            remaining -= len(item["text"])
-        ledger.setdefault("section_context", {})[version_id + "|" + section_id] = {
-            "title": fetched["title"],
-            "version_id": version_id,
-            "ordered_evidence_ids": [eid for eid in ordered_ids if eid in ledger["evidence"]],
-            "coverage": fetched["coverage"]
-            if all(eid in ledger["evidence"] for eid in ordered_ids)
-            else "budget_limited",
-        }
+            if observation:
+                observation.update(
+                    output={
+                        "new_items": len(ledger["evidence"]) - before,
+                        "coverage": ledger["section_context"][version_id + "|" + section_id][
+                            "coverage"
+                        ],
+                    }
+                )
 
     def act(self, state):
         """Execute one evidence-collection tool and checkpoint its ledger reference.
@@ -323,52 +352,87 @@ the same tool arguments. You have a maximum of five total exploration iterations
         if fingerprint in state.get("seen", []):
             return {"stop_reason": "no_progress"}
         ledger = self.ledger(state)
-        before = len(ledger["evidence"])
+        previous_evidence = set(ledger["evidence"])
+        before = len(previous_evidence)
         try:
-            if action["tool"] == "outline":
-                # Inspect headings and section IDs to choose where to read next, without body text.
-                _, section_map = self.section_map(action["version_id"])
-                ledger["outlines"][action["version_id"]] = sections.outline(section_map)[:100]
-            elif action["tool"] == "section":
-                # Read a chosen section and parent introduction to recover rules and exceptions.
-                self.add_section(ledger, action["version_id"], action["section_id"])
-            elif action["tool"] == "compare":
-                # Collect both revisions within budget and record text changes for paired citations.
-                if len(self.versions) != 2:
-                    raise ValueError("Compare requires two explicitly selected revisions")
-                for version in self.versions:
-                    _, section_map = self.section_map(version["version_id"])
-                    for root in [s for s in section_map["sections"] if s["parent_id"] is None]:
-                        self.add_section(ledger, version["version_id"], root["section_id"], False)
-                left, right = [self.section_map(v["version_id"])[1] for v in self.versions]
-                ledger["comparison"] = {
-                    "left_version_id": self.versions[0]["version_id"],
-                    "right_version_id": self.versions[1]["version_id"],
-                    **sections.compare_maps(left, right),
-                }
-            elif action["tool"] == "search":
-                # Find relevant authorized text, then expand hits into citable canonical sections.
-                chosen = self.versions
-                if action["version_id"]:
-                    self.section_map(action["version_id"])
-                    chosen = [v for v in self.versions if v["version_id"] == action["version_id"]]
-                req = SearchRequest(
-                    query=action["query"],
-                    scope="selected_versions",
-                    version_ids=[v["version_id"] for v in chosen[:10]],
-                    limit=4,
-                )
-                # Internally the pinned scope can contain up to 100 versions.
-                hits = search(self.actor, req, chosen)["items"]
-                expanded = set()
-                for hit in hits:
-                    version_id = hit["version_id"]
-                    _, section_map = self.section_map(version_id)
-                    for source in hit["sources"]:
-                        item = section_map["items"].get(source["source_item_ref"])
-                        if item and (version_id, item["section_id"]) not in expanded:
-                            self.add_section(ledger, version_id, item["section_id"])
-                            expanded.add((version_id, item["section_id"]))
+            with observe(
+                "tool." + action["tool"],
+                self.job["run_id"],
+                observation_type="tool",
+                input={
+                    "iteration": state["iteration"],
+                    "arguments": trace_payload(
+                        {key: action.get(key, "") for key in ("query", "version_id", "section_id")}
+                    ),
+                },
+            ) as observation:
+                if action["tool"] == "outline":
+                    # Inspect headings and section IDs to choose where to read next, without body text.
+                    _, section_map = self.section_map(action["version_id"])
+                    ledger["outlines"][action["version_id"]] = sections.outline(section_map)[:100]
+                elif action["tool"] == "section":
+                    # Read a chosen section and parent introduction to recover rules and exceptions.
+                    self.add_section(ledger, action["version_id"], action["section_id"])
+                elif action["tool"] == "compare":
+                    # Collect both revisions within budget and record text changes for paired citations.
+                    if len(self.versions) != 2:
+                        raise ValueError("Compare requires two explicitly selected revisions")
+                    for version in self.versions:
+                        _, section_map = self.section_map(version["version_id"])
+                        for root in [s for s in section_map["sections"] if s["parent_id"] is None]:
+                            self.add_section(
+                                ledger, version["version_id"], root["section_id"], False
+                            )
+                    left, right = [self.section_map(v["version_id"])[1] for v in self.versions]
+                    ledger["comparison"] = {
+                        "left_version_id": self.versions[0]["version_id"],
+                        "right_version_id": self.versions[1]["version_id"],
+                        **sections.compare_maps(left, right),
+                    }
+                elif action["tool"] == "search":
+                    # Find relevant authorized text, then expand hits into citable canonical sections.
+                    chosen = self.versions
+                    if action["version_id"]:
+                        self.section_map(action["version_id"])
+                        chosen = [
+                            v for v in self.versions if v["version_id"] == action["version_id"]
+                        ]
+                    req = SearchRequest(
+                        query=action["query"],
+                        scope="selected_versions",
+                        version_ids=[v["version_id"] for v in chosen[:10]],
+                        limit=4,
+                    )
+                    # Internally the pinned scope can contain up to 100 versions.
+                    hits = search(self.actor, req, chosen)["items"]
+                    expanded = set()
+                    for hit in hits:
+                        version_id = hit["version_id"]
+                        _, section_map = self.section_map(version_id)
+                        for source in hit["sources"]:
+                            item = section_map["items"].get(source["source_item_ref"])
+                            if item and (version_id, item["section_id"]) not in expanded:
+                                self.add_section(ledger, version_id, item["section_id"])
+                                expanded.add((version_id, item["section_id"]))
+                if observation:
+                    tool_result = {
+                        "evidence": {
+                            eid: item
+                            for eid, item in ledger["evidence"].items()
+                            if eid not in previous_evidence
+                        }
+                    }
+                    if action["tool"] == "outline":
+                        tool_result["outline"] = ledger["outlines"][action["version_id"]]
+                    elif action["tool"] == "compare":
+                        tool_result["comparison"] = ledger["comparison"]
+                    observation.update(
+                        output={
+                            "new_items": len(ledger["evidence"]) - before,
+                            "warnings": list(ledger["warnings"]),
+                            "result": trace_payload(tool_result),
+                        }
+                    )
         except (ValueError, HTTPException) as exc:
             # Access failures are not exposed to the planner as document-existence hints.
             if isinstance(exc, HTTPException) and exc.status_code in (401, 403, 404):
